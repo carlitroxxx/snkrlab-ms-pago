@@ -19,8 +19,12 @@ class ErrorDispatchTest {
     static String base;
     @Configuration(proxyBeanMethods=false)
     @EnableAutoConfiguration(excludeName="org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration")
-    @Import({TestSecurity.class, Probe.class, com.snkrlab.pago.webpay.WebpayController.class})
+    @Import({TestSecurity.class, Probe.class, com.snkrlab.pago.webpay.WebpayController.class,
+        com.snkrlab.pago.webpay.ValidacionPagoController.class})
     static class App {
+        @Bean com.snkrlab.pago.service.ValidacionPagoService validacion() {
+            return mock(com.snkrlab.pago.service.ValidacionPagoService.class);
+        }
         @Bean com.snkrlab.pago.webpay.WebpayService service() {
             return new com.snkrlab.pago.webpay.WebpayService(
                 mock(com.snkrlab.pago.webpay.WebpayRepository.class),
@@ -28,6 +32,8 @@ class ErrorDispatchTest {
                 mock(com.snkrlab.pago.webpay.WebpayGateway.class),
                 mock(com.snkrlab.pago.webpay.OrdenConsultaClient.class),
                 mock(com.snkrlab.pago.webpay.CompraGuard.class),
+                mock(com.snkrlab.pago.webpay.UsuarioPagoGuard.class),
+                mock(com.snkrlab.pago.service.ValidacionPagoService.class),
                 mock(org.springframework.transaction.PlatformTransactionManager.class),
                 "http://localhost/retorno","https://cognito.example");
         }
@@ -37,9 +43,10 @@ class ErrorDispatchTest {
         @Override @Bean public JwtDecoder jwtDecoder() {
             return token -> {
                 if (!List.of("cliente","administrador").contains(token)) throw new BadJwtException("Token de prueba invalido");
-                return Jwt.withTokenValue(token).header("alg","RS256").subject("test")
-                    .claim("iss","https://cognito.example")
-                    .claim("cognito:groups",List.of(token.equals("cliente")?"Cliente":"Administrador")).build();
+                var jwt = Jwt.withTokenValue(token).header("alg","RS256").subject("test");
+                return token.equals("cliente")
+                    ? jwt.claim("iss","https://cognito.example").claim("cognito:groups",List.of("Cliente")).build()
+                    : jwt.claim("iss","https://azure.example").claim("roles",List.of("Administrador")).build();
             };
         }
     }
@@ -68,10 +75,18 @@ class ErrorDispatchTest {
     @Test void retornoPostSinParametros() throws Exception {assertEquals(400,request("POST","/api/v1/pagos/webpay/retorno",null));}
     @Test void errorDirectoNoEsPublico() throws Exception {assertEquals(401,request("GET","/error",null));}
     @Test void rutasProtegidasExigenJwtYRol() throws Exception {
+        assertEquals(403,request("POST","/api/v1/pagos","cliente"));
         assertEquals(401,request("GET","/prueba-protegida",null));
         assertEquals(401,request("GET","/prueba-protegida","invalido"));
         assertEquals(403,request("GET","/prueba-protegida","administrador"));
         assertEquals(200,request("GET","/prueba-protegida","cliente"));
         assertEquals(401,request("POST","/api/v1/pagos/webpay/transacciones",null));
+    }
+    @Test void soloAdministradorVeEventosYNoPuedeValidarCompras() throws Exception {
+        var eventos="/api/v1/pagos/webpay/antifraude/eventos";
+        assertEquals(401,request("GET",eventos,null));
+        assertEquals(403,request("GET",eventos,"cliente"));
+        assertEquals(200,request("GET",eventos,"administrador"));
+        assertEquals(403,request("POST","/api/v1/pagos/webpay/validar","administrador"));
     }
 }

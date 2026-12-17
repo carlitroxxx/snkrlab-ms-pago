@@ -18,7 +18,8 @@ class WebpayIdempotenciaTest {
     @BeforeEach void preparar() {
         var manager=mock(PlatformTransactionManager.class);
         when(manager.getTransaction(any())).thenReturn(mock(TransactionStatus.class));
-        service=new WebpayService(repo,mock(PagoRepository.class),gateway,ordenes,mock(CompraGuard.class),manager,
+        service=new WebpayService(repo,mock(PagoRepository.class),gateway,ordenes,mock(CompraGuard.class),
+            mock(UsuarioPagoGuard.class),mock(com.snkrlab.pago.service.ValidacionPagoService.class),manager,
             "http://localhost/retorno","https://cognito.example");
         w=new WebpayIntento(); w.ordenId=1L; w.checkoutId=UUID.randomUUID(); w.intentoId=UUID.randomUUID();
         w.usuarioId="cognito:cliente"; w.estado="PENDIENTE"; w.importe=1000; w.buyOrder="orden";
@@ -27,9 +28,11 @@ class WebpayIdempotenciaTest {
         when(repo.bloquear(1L)).thenReturn(Optional.of(w));
         when(repo.findByToken("token")).thenReturn(Optional.of(w));
     }
-    @Test void reintentoNoCreaOtraTransaccion() {
+    @Test void reintentoNoCreaOtraTransaccion() throws Exception {
         var respuesta=service.crear(new WebpayService.Solicitud(w.intentoId,w.checkoutId,1L),jwt);
-        assertEquals("token",respuesta.token()); verifyNoInteractions(gateway,ordenes);
+        assertNull(respuesta.token()); verify(gateway).consultar("token");
+        verify(gateway,never()).crear(any(),any(),anyInt(),any());
+        verify(gateway,never()).confirmar(any()); verifyNoInteractions(ordenes);
         assertThrows(ResponseStatusException.class,()->service.crear(new WebpayService.Solicitud(UUID.randomUUID(),w.checkoutId,1L),jwt));
     }
     @Test void consultaNoExponeTokenYRechazaOtroPropietario() {
@@ -37,6 +40,13 @@ class WebpayIdempotenciaTest {
         w.usuarioId="otro";
         assertThrows(ResponseStatusException.class,()->service.consultar(1L,jwt,true));
         verifyNoInteractions(gateway);
+    }
+    @Test void identidadCanonicaDistingueCognitoYAzure() {
+        assertEquals("cognito:cliente",service.usuario(jwt));
+        var azure=Jwt.withTokenValue("test").header("alg","RS256").claim("iss","https://azure.example")
+            .claim("oid","objeto-azure").subject("sujeto-distinto").build();
+        assertEquals("objeto-azure",service.usuario(azure));
+        assertThrows(ResponseStatusException.class,() -> service.usuario(null));
     }
     @Test void commitInciertoNoSeRepite() throws Exception {
         when(gateway.confirmar("token")).thenThrow(new java.io.IOException());
@@ -47,7 +57,8 @@ class WebpayIdempotenciaTest {
         verify(gateway,times(1)).confirmar("token"); verify(gateway,times(1)).consultar("token");
     }
     @Test void anulacionYRetornoMixtoSoloConsultan() throws Exception {
-        service.retornar(Map.of("TBK_TOKEN","token","token_ws","token"));
+        service.retornar(Map.of("TBK_TOKEN","token","token_ws","token",
+            "TBK_ORDEN_COMPRA","orden","TBK_ID_SESION","sesion"));
         verify(gateway,never()).confirmar(any()); verify(gateway).consultar("token");
     }
     @Test void tokenDesconocidoNoInvocaProveedor() {
@@ -60,9 +71,22 @@ class WebpayIdempotenciaTest {
         assertEquals(7L,service.consultar(1L,jwt,true).pagoId());
         verifyNoInteractions(gateway);
     }
-    @Test void resultadoInciertoNoOfreceOtroFormulario() {
+    @Test void resultadoInciertoNoOfreceOtroFormulario() throws Exception {
         w.estado="INCIERTO";
         assertNull(service.crear(new WebpayService.Solicitud(w.intentoId,w.checkoutId,1L),jwt).token());
+        verify(gateway).consultar("token");
+        verify(gateway,never()).confirmar(any());
+    }
+    @Test void timeoutCorrelacionadoConsultaSinInventarAnulacion() throws Exception {
+        when(repo.findByBuyOrderAndSessionId("orden","sesion")).thenReturn(Optional.of(w));
+        when(gateway.consultar("token")).thenReturn(new WebpayGateway.Resultado("orden","sesion",1000,"INITIALIZED",-2));
+        service.retornar(Map.of("TBK_ORDEN_COMPRA","orden","TBK_ID_SESION","sesion"));
+        assertEquals("INCIERTO",w.estado); assertNull(w.anulacionRecibida);
+        verify(gateway,never()).confirmar(any());
+    }
+    @Test void mixtoConTokensDistintosNoInvocaSdk() {
+        assertThrows(ResponseStatusException.class,()->service.retornar(Map.of("token_ws","otro","TBK_TOKEN","token",
+            "TBK_ORDEN_COMPRA","orden","TBK_ID_SESION","sesion")));
         verifyNoInteractions(gateway);
     }
     @Test void anulacionCorrelacionadaPersisteYBloqueaCommitPosterior() throws Exception {

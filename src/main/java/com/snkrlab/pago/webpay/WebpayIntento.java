@@ -20,4 +20,5 @@ public class WebpayIntento {
     public Long pagoId;
     public boolean commitIniciado;
     public Boolean anulacionRecibida;
+    @Column(updatable=false) public java.time.LocalDateTime fechaInicio;
 }

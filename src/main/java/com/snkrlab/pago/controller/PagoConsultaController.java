@@ -14,4 +14,8 @@ public class PagoConsultaController {
     public PagoRespuestaDTO consultar(@PathVariable Long id,@AuthenticationPrincipal Jwt jwt) {
         return pagos.consultarPorId(id,webpay.usuario(jwt));
     }
+    @GetMapping("/api/v1/pagos/intentos/{id}")
+    public PagoRespuestaDTO recuperar(@PathVariable java.util.UUID id,@AuthenticationPrincipal Jwt jwt) {
+        return pagos.consultarPorIntento(id,webpay.usuario(jwt));
+    }
 }
