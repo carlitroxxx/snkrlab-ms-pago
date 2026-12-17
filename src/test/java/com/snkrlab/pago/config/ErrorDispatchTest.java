@@ -1,20 +1,33 @@
 package com.snkrlab.pago.config;
+import com.snkrlab.pago.repository.AlertaFraudeRepository;
+import com.snkrlab.pago.service.ValidacionPagoService;
+import com.snkrlab.pago.webpay.UsuarioPagoGuard;
 import org.junit.jupiter.api.*;
+import org.mockito.ArgumentMatchers;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import java.net.*;
 import java.net.http.*;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Clock;
+import java.time.LocalDateTime;
 import java.util.*;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.security.oauth2.jwt.*;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.HttpStatus;
+import tools.jackson.databind.json.JsonMapper;
 
 class ErrorDispatchTest {
+    private static final String USUARIO = "cognito:cliente-ñ";
+    private static final String OTRO_USUARIO = "otro-cliente";
     static ConfigurableApplicationContext context;
     static String base;
     @Configuration(proxyBeanMethods=false)
@@ -22,8 +35,19 @@ class ErrorDispatchTest {
     @Import({TestSecurity.class, Probe.class, com.snkrlab.pago.webpay.WebpayController.class,
         com.snkrlab.pago.webpay.ValidacionPagoController.class})
     static class App {
-        @Bean com.snkrlab.pago.service.ValidacionPagoService validacion() {
-            return mock(com.snkrlab.pago.service.ValidacionPagoService.class);
+        @Bean ValidacionPagoService validacion() {
+            var db = mock(JdbcTemplate.class);
+            when(db.query(contains("FROM antifraude_evento"),
+                    ArgumentMatchers.<RowMapper<ValidacionPagoService.Evento>>any())).thenAnswer(invocacion -> {
+                RowMapper<ValidacionPagoService.Evento> mapper = invocacion.getArgument(1);
+                return List.of(
+                    mapper.mapRow(filaEvento(USUARIO, "9007199254740993"), 0),
+                    mapper.mapRow(filaEvento(USUARIO, "16"), 1),
+                    mapper.mapRow(filaEvento(OTRO_USUARIO, "15"), 2)
+                );
+            });
+            return new ValidacionPagoService(db, mock(UsuarioPagoGuard.class),
+                    mock(AlertaFraudeRepository.class), Clock.systemUTC());
         }
         @Bean com.snkrlab.pago.webpay.WebpayService service() {
             return new com.snkrlab.pago.webpay.WebpayService(
@@ -86,7 +110,32 @@ class ErrorDispatchTest {
         var eventos="/api/v1/pagos/webpay/antifraude/eventos";
         assertEquals(401,request("GET",eventos,null));
         assertEquals(403,request("GET",eventos,"cliente"));
-        assertEquals(200,request("GET",eventos,"administrador"));
         assertEquals(403,request("POST","/api/v1/pagos/webpay/validar","administrador"));
+
+        var peticion = HttpRequest.newBuilder(URI.create(base + eventos))
+                .header("Authorization", "Bearer administrador").build();
+        var respuesta = HttpClient.newHttpClient().send(peticion, HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, respuesta.statusCode());
+        var cuerpo = context.getBean(JsonMapper.class).readTree(respuesta.body());
+        assertEquals(3, cuerpo.size());
+        assertEquals("d2f6db111ff5", cuerpo.get(0).get("idCliente").asString());
+        assertEquals("d2f6db111ff5", cuerpo.get(1).get("idCliente").asString());
+        assertEquals("2362f9a77843", cuerpo.get(2).get("idCliente").asString());
+        assertEquals("2026-12-16T12:00:00Z", cuerpo.get(0).get("fecha").asString());
+        assertEquals("BLOQUEADO", cuerpo.get(0).get("resultado").asString());
+        assertEquals(2, cuerpo.get(0).get("particion").intValue());
+        assertEquals("9007199254740993", cuerpo.get(0).get("offset").asString());
+        assertFalse(respuesta.body().contains("cognito:"));
+        assertFalse(respuesta.body().contains(OTRO_USUARIO));
+    }
+
+    private static ResultSet filaEvento(String usuario, String offset) throws SQLException {
+        var fila = mock(ResultSet.class);
+        when(fila.getObject("procesada", LocalDateTime.class)).thenReturn(LocalDateTime.of(2026, 12, 16, 12, 0));
+        when(fila.getString("resultado")).thenReturn("BLOQUEADO");
+        when(fila.getInt("particion")).thenReturn(2);
+        when(fila.getString("kafka_offset")).thenReturn(offset);
+        when(fila.getString("usuario")).thenReturn(usuario);
+        return fila;
     }
 }

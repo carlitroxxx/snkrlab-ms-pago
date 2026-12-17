@@ -3,8 +3,12 @@ package com.snkrlab.pago.service;
 import com.snkrlab.pago.model.AlertaFraude;
 import com.snkrlab.pago.repository.AlertaFraudeRepository;
 import com.snkrlab.pago.webpay.UsuarioPagoGuard;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.*;
 import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -23,7 +27,7 @@ public class ValidacionPagoService {
     private final Clock reloj;
 
     public record Vista(UUID id, String estado, long segundosRestantes) {}
-    public record Evento(Instant fecha, String resultado, int particion, String offset) {}
+    public record Evento(Instant fecha, String resultado, int particion, String offset, String idCliente) {}
     private record Solicitud(long secuencia, UUID id, LocalDateTime recibida, String checkout,
                              boolean consumida, boolean rechazada, String resultado) {}
 
@@ -122,11 +126,22 @@ public class ValidacionPagoService {
     }
 
     public List<Evento> recientes() {
+        final MessageDigest sha256;
+        try {
+            sha256 = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 no está disponible.", e);
+        }
+
         return db.query("""
-            SELECT procesada,resultado,particion,kafka_offset FROM antifraude_evento
+            SELECT procesada,resultado,particion,kafka_offset,usuario FROM antifraude_evento
             ORDER BY procesada DESC,secuencia DESC LIMIT 50
-            """, (r, i) -> new Evento(r.getObject(1, LocalDateTime.class).toInstant(ZoneOffset.UTC),
-                r.getString(2), r.getInt(3), r.getString(4)));
+            """, (r, i) -> {
+            byte[] hash = sha256.digest(r.getString("usuario").getBytes(StandardCharsets.UTF_8));
+            String idCliente = HexFormat.of().formatHex(hash).substring(0, 12);
+            return new Evento(r.getObject("procesada", LocalDateTime.class).toInstant(ZoneOffset.UTC),
+                    r.getString("resultado"), r.getInt("particion"), r.getString("kafka_offset"), idCliente);
+        });
     }
 
     private Solicitud buscar(String usuario, String columna, UUID clave) {
